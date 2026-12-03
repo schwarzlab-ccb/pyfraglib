@@ -9,6 +9,7 @@ pyfraglib Documentation
 
    installation
    quickstart
+   tutorial/index
    cli/index
    api/index
    simulation/index
