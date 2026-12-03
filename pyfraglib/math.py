@@ -145,10 +145,15 @@ def negative_log_likelihood(
 
 def read_gmm_config(
     config_filepath: str
-) -> tuple[int, float, list[float], list[tuple[float, float]]]:
+) -> tuple[
+    int, float, list[float], list[tuple[float, float]], int | None
+]:
     """
     We do some basic validation, but don't exhaust possible error conditions in
     our sanity checks.
+
+    The optional ``seed`` field (an int >= 0) seeds the random subsample that
+    the GMM is fitted to. It is returned as ``None`` if absent.
     """
     with open(config_filepath, "r") as config_file:
         config: dict[str, object] = json.load(config_file)
@@ -163,6 +168,11 @@ def read_gmm_config(
             fail("'subsample_percentage' in GMM config must be a float > 0.0 "
                  " and <= 1.0")
         ssp: float = float(_ssp)
+
+        _seed: object = config.get("seed")
+        if _seed is not None and (type(_seed) is not int or _seed < 0):
+            fail("'seed' in GMM config must be an int >= 0")
+        seed: int | None = None if _seed is None else int(_seed)
 
         _ml: object = config.get("means_lower_bounds")
         _mu: object = config.get("means_upper_bounds")
@@ -202,7 +212,7 @@ def read_gmm_config(
         p_bounds: list[tuple[float, float]] = [(0.0, 1.0)] * n
         bounds: list[tuple[float, float]] = mean_bounds + std_bounds + p_bounds
 
-        return n, ssp, initials, bounds
+        return n, ssp, initials, bounds, seed
 
 
 def hessian(
@@ -224,13 +234,20 @@ def fit_gmm(
 
     initial_params: list[float]
     bounds: list[tuple[float, float]]
-    n, subsample_perc, initial_params, bounds = \
+    seed: int | None
+    n, subsample_perc, initial_params, bounds, seed = \
         read_gmm_config(config_filepath)
 
     subsample_size: int = int(len(data)*subsample_perc)
-    data_sample: npt.NDArray[np.float64] = np.random.choice(
-        a=data, size=subsample_size, replace=False
-    )
+    data_sample: npt.NDArray[np.float64]
+    if seed is None:
+        data_sample = np.random.choice(
+            a=data, size=subsample_size, replace=False
+        )
+    else:
+        data_sample = np.random.default_rng(seed).choice(
+            data, size=subsample_size, replace=False
+        )
     if subsample_size > LARGE_DATASET_THRESHOLD:
         logger.warning(
             f"fitting a GMM to {subsample_size} fragments might take "

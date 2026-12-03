@@ -123,6 +123,17 @@ class TestGMMConfig(unittest.TestCase):
             json.dump(config_data, f)
             return f.name
 
+    VALID_CONFIG: dict[str, object] = {
+        "number_of_gaussians": 1,
+        "subsample_percentage": 0.5,
+        "means_lower_bounds": [140.0],
+        "means_upper_bounds": [180.0],
+        "std_lower_bounds": [5.0],
+        "std_upper_bounds": [25.0],
+        "initial_means": [160.0],
+        "initial_pis": [1.0]
+    }
+
     def test_read_gmm_config_valid(self) -> None:
         """Test reading valid GMM configuration."""
         config_data = {
@@ -138,10 +149,11 @@ class TestGMMConfig(unittest.TestCase):
 
         config_path = self.create_test_config(config_data)
         try:
-            n, ssp, initials, bounds = read_gmm_config(config_path)
+            n, ssp, initials, bounds, seed = read_gmm_config(config_path)
 
             self.assertEqual(n, 2)
             self.assertEqual(ssp, 0.1)
+            self.assertIsNone(seed)  # no seed given
             self.assertEqual(len(initials), 6)  # 2*3 parameters
             self.assertEqual(len(bounds), 6)  # 2*3 bounds
             self.assertEqual(initials[0], 120.0)  # First mean
@@ -226,6 +238,33 @@ class TestGMMConfig(unittest.TestCase):
         finally:
             os.unlink(config_path)
 
+    def test_read_gmm_config_seed(self) -> None:
+        """Test that an optional seed is read."""
+        config_path = self.create_test_config(
+            {**self.VALID_CONFIG, "seed": 7}
+        )
+        try:
+            seed = read_gmm_config(config_path)[4]
+            self.assertEqual(seed, 7)
+        finally:
+            os.unlink(config_path)
+
+    @patch("pyfraglib.math.fail")
+    def test_read_gmm_config_invalid_seed(
+        self, mock_fail: MagicMock
+    ) -> None:
+        """Test that negative, float and bool seeds are rejected."""
+        mock_fail.side_effect = SystemExit(1)
+        for bad in (-1, 1.5, True, "1"):
+            config_path = self.create_test_config(
+                {**self.VALID_CONFIG, "seed": bad}
+            )
+            try:
+                with self.assertRaises(SystemExit):
+                    read_gmm_config(config_path)
+            finally:
+                os.unlink(config_path)
+
 
 class TestGMMFitting(unittest.TestCase):
     """Test GMM fitting functionality."""
@@ -267,6 +306,47 @@ class TestGMMFitting(unittest.TestCase):
             mock_minimize.assert_called_once()
         finally:
             os.unlink(config_path)
+
+    def _subsample(self, config: dict[str, object]) -> list[float]:
+        """Run ``fit_gmm`` with a mocked optimizer, return the subsample."""
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump(config, f)
+        data: npt.NDArray[np.float64] = np.arange(1000, dtype=np.float64)
+        try:
+            with patch("pyfraglib.math.minimize"):
+                sample = fit_gmm(data, f.name)[3]
+        finally:
+            os.unlink(f.name)
+        return [float(v) for v in sample]
+
+    def test_fit_gmm_seed_reproducible(self) -> None:
+        """The same seed gives the same subsample, regardless of the global
+        NumPy random state."""
+        config: dict[str, object] = {
+            **TestGMMConfig.VALID_CONFIG, "seed": 3
+        }
+        np.random.seed(1)
+        first = self._subsample(config)
+        np.random.seed(2)
+        second = self._subsample(config)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 500)
+        other = self._subsample({**config, "seed": 4})
+        self.assertNotEqual(first, other)
+
+    def test_fit_gmm_unseeded_uses_global_state(self) -> None:
+        """Without a seed, the subsample is identical to the un-seeded
+        behavior, i.e. ``np.random.choice`` on the global state."""
+        config: dict[str, object] = dict(TestGMMConfig.VALID_CONFIG)
+        np.random.seed(5)
+        sample = self._subsample(config)
+        np.random.seed(5)
+        expected = np.random.choice(
+            a=np.arange(1000, dtype=np.float64), size=500, replace=False
+        )
+        self.assertEqual(sample, [float(v) for v in expected])
 
     def test_hessian(self) -> None:
         """Test hessian function (returns zeros)."""
