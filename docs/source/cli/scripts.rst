@@ -87,7 +87,7 @@ Input Requirements
 Output Files
 ~~~~~~~~~~~~
 
-* ``nmf_mixing_coefficients.csv`` - Sample composition weights (sum to 1.0 per sample)
+* ``nmf_mixing_coefficients.csv`` - Raw per-sample loadings of each component (the NMF ``W`` matrix). They do not sum to 1. To obtain fractions per sample, multiply each loading by the row sum of the corresponding signature in ``nmf_signatures.csv`` and normalize each sample to 1 (see the :doc:`../tutorial/index`)
 * ``nmf_signatures.csv`` - Component signatures across fragment lengths
 * ``nmf_signatures.png`` - Component signature line plots
 * ``nmf_sample_composition.png`` - Sample composition heatmap
