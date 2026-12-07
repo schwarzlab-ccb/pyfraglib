@@ -60,6 +60,22 @@ class MockAlignedSegment:
         self.is_secondary = is_secondary
         self.is_supplementary = is_supplementary
 
+    @property
+    def flag(self) -> int:
+        """SAM flag bits derived from the boolean attributes."""
+        bits: list[tuple[bool, int]] = [
+            (self.is_unmapped, 0x4), (self.is_reverse, 0x10),
+            (self.is_read1, 0x40), (self.is_read2, 0x80),
+            (self.is_secondary, 0x100), (self.is_duplicate, 0x400),
+            (self.is_supplementary, 0x800),
+        ]
+        return sum(bit for is_set, bit in bits if is_set)
+
+    @property
+    def reference_id(self) -> int:
+        """Stand-in contig ID: equal iff ``reference_name`` is equal."""
+        return hash(self.reference_name)
+
     def get_reference_positions(self, full_length: bool = False) -> list[int]:
         """Mock method to return reference positions."""
         return list(range(self.reference_start, self.reference_end))

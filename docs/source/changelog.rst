@@ -1,6 +1,17 @@
 Changelog
 =========
 
+Version 0.7.2 (2026-12-07)
+--------------------------
+
+**Performance:**
+
+* ``pyfrag.py extract`` is roughly 50% faster while results are unchanged. The speedup comes from multi-threaded BAM decompression, a leaner per-read loop, faster fragment construction, and pausing Python's cyclic garbage collector while reading the BAM file.
+
+**New Features:**
+
+* ``pyfrag.py extract --threads``: number of threads used to decompress each BAM file. Defaults to up to 4 for a single BAM file and 1 per file with ``--bam-dir``, so total CPU usage of a single-file run rises slightly. ``Fragment.from_bam``, ``from_bams`` and ``bams_to_frags`` take a matching ``threads`` argument (default 1); with more than one thread, the batch functions start correspondingly fewer worker processes.
+
 Version 0.7.1 (2026-12-07)
 --------------------------
 

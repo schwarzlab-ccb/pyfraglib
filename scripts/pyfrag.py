@@ -183,6 +183,11 @@ def create_argparser() -> argparse.ArgumentParser:
         help="If set, paired-end reads without the proper-pair flag (0x2) "
         "are ignored. Incompatible with --nanopore. Not set by default.")
     argparser_extract.add_argument(
+        "--threads", type=int, dest="threads", default=None,
+        help="Number of threads used to decompress each BAM file. "
+        "Default: up to 4 for a single BAM file, 1 per file with --bam-dir "
+        "(files are then processed in parallel).")
+    argparser_extract.add_argument(
         "--max-insert-size", type=int, dest="max_insert_size", default=900,
         help="Upper bound on fragment insert size (bp). Fragments whose "
         "length is at or above this value are marked bogus during "
@@ -295,6 +300,7 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
     min_mapq: Final[int] = args.min_mapq
     skip_supplementary: Final[bool] = args.skip_supplementary
     require_proper_pair: Final[bool] = args.require_proper_pair
+    threads_arg: Optional[int] = args.threads
 
     if bam_file and bam_dir:
         fail("--bam-dir and --bam-file are incompatible options", logger)
@@ -320,6 +326,14 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
     if len(bam_files) == 0:
         fail("no bam files found; file extension `.bam' is required", logger)
 
+    threads: int
+    if threads_arg is None:
+        threads = min(4, detect_cpus()) if len(bam_files) == 1 else 1
+    elif threads_arg < 1:
+        fail("--threads must be at least 1", logger)
+    else:
+        threads = threads_arg
+
     has_vcf_file: Final[bool] = args.has_vcf_file
     vcf_files: Optional[list[str]] = None
     if has_vcf_file:
@@ -336,9 +350,10 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
 
     logger.info(
         "QC thresholds: max insert size = {} bp, min MAPQ = {}, skip "
-        "secondary/supplementary = {}, require proper pair = {}".format(
+        "secondary/supplementary = {}, require proper pair = {}, threads "
+        "per BAM = {}".format(
             max_insert_size, min_mapq, skip_supplementary,
-            require_proper_pair
+            require_proper_pair, threads
         )
     )
 
@@ -348,7 +363,7 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
         bam_files, vcf_files, out_dir, is_nanopore,
         max_insert_size=max_insert_size, min_mapq=min_mapq,
         skip_supplementary=skip_supplementary,
-        require_proper_pair=require_proper_pair,
+        require_proper_pair=require_proper_pair, threads=threads,
     )
 
 

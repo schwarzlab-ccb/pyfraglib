@@ -189,6 +189,7 @@ FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
 more details. You should have received a copy of the GNU General Public
 License along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
+import gc
 import logging
 import os
 import pysam
@@ -212,9 +213,22 @@ MIN_MAPQ: Final = 20
 DEFAULT_KMER_LEN: Final = 3
 MAX_KMER_LEN: Final = 4
 UNKNOWN_END: Final[str] = "N" * MAX_KMER_LEN
+
+# @NOTE(ds): SAM flag bits. Testing ``read.flag`` against these once per read
+# is much cheaper than querying several ``pysam`` properties.
+_FLAG_PROPER_PAIR: Final[int] = 0x2
+_FLAG_UNMAPPED: Final[int] = 0x4
+_FLAG_REVERSE: Final[int] = 0x10
+_FLAG_READ1: Final[int] = 0x40
+_FLAG_READ2: Final[int] = 0x80
+_FLAG_SECONDARY: Final[int] = 0x100
+_FLAG_DUPLICATE: Final[int] = 0x400
+_FLAG_SUPPLEMENTARY: Final[int] = 0x800
 VALID_CHROMOSOME_NAMES: Final = [str(x) for x in range(1, 23)] + \
                                 ["chr{}".format(x) for x in range(1, 23)] + \
                                 ["X", "x", "Y", "y", "chrX", "chrY", "M", "m"]
+_VALID_CHROMOSOME_SET: Final[frozenset[str]] = \
+    frozenset(VALID_CHROMOSOME_NAMES)
 
 FRAG_SCHEMA: pa.Schema = pa.schema([  # type: ignore
     pa.field("start_pos", pa.int64(), nullable=False),
@@ -326,9 +340,74 @@ class Fragment:
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ
     ) -> None:
-        # @NOTE(ds): We do all genomic calculations for paired-end reads in one
-        # big function. All variables above are filled in after this call.
-        self._assign_read_pair_coords(read, mate)
+        # @NOTE(ds): We do all genomic calculations and quality checks for
+        # paired-end reads in one function. It runs once per fragment, so
+        # every ``pysam`` property (comparatively expensive) is read once and
+        # orientation checks use the SAM flag bits directly.
+        s1: int = read.reference_start
+        s2: int = mate.reference_start
+        e1: Optional[int] = read.reference_end
+        e2: Optional[int] = mate.reference_end
+        chrom: Optional[str] = read.reference_name
+
+        # @NOTE(ds): We are only looking at aligned, paired reads so we should
+        # never encounter the following error.
+        if not (e1 and e2 and chrom):
+            fail("_init_paired_ended: possibly unmapped read")
+        assert (s1 < e1) and (s2 < e2)
+
+        flag1: int = read.flag
+        flag2: int = mate.flag
+        tlen1: int = read.template_length
+        tlen2: int = mate.template_length
+
+        left_read: pysam.AlignedSegment
+        right_read: pysam.AlignedSegment
+        left_flag: int
+        right_flag: int
+        left_tlen: int
+        if s1 < s2:
+            left_read, left_flag, left_tlen = read, flag1, tlen1
+            right_read, right_flag = mate, flag2
+        else:
+            # @BUG(ds): Unclear how we should handle cases of overlapping
+            # reads (i.e. ``s1 == s2``).
+            left_read, left_flag, left_tlen = mate, flag2, tlen2
+            right_read, right_flag = read, flag1
+
+        start_pos: int = min(s1, s2)
+        end_pos: int = max(e1, e2)
+        length: int = abs(left_tlen)
+        self.start_pos = start_pos
+        self.end_pos = end_pos
+        self.chrom = chrom
+        self.length = length
+
+        # @BUG(ds): Fragile code ahead!
+        # @BUG(ds): We did not choose ``read.query_alignment_sequence``. See
+        # the ``pysam`` docs for info on differences between the two. Also,
+        # sometimes there are Ns in the sequence.
+        left_seq: Optional[str] = left_read.query_sequence
+        right_seq: Optional[str] = right_read.query_sequence
+        assert left_seq
+        assert right_seq
+
+        # We could consider different read pair orientations. It seems to be
+        # the safest (i.e. most conservative) option to just consider FR
+        # read pairs, though.
+        if not left_flag & _FLAG_REVERSE and right_flag & _FLAG_REVERSE:
+            # According to ``pysam``, the reverse read is already reverse-
+            # complemented. Thus, we shouldn't have to do anything, really.
+            self.end5p = left_seq[0:MAX_KMER_LEN]
+            self.end3p = right_seq[-MAX_KMER_LEN:]
+        else:
+            self.end5p = self.end3p = UNKNOWN_END
+
+        # @BUG(ds): Fragile code ahead!
+        if left_flag & _FLAG_READ1:
+            self.is_forward = not left_flag & _FLAG_REVERSE
+        else:
+            self.is_forward = not right_flag & _FLAG_REVERSE
 
         if mutated_reads is None:
             self.is_mutated = None
@@ -336,9 +415,31 @@ class Fragment:
             self.is_mutated = (read.query_name in mutated_reads or
                                mate.query_name in mutated_reads)
 
-        self.is_bogus = self._determine_bogus(
-            read, mate, max_insert_size, min_mapq
-        )
+        # @NOTE(ds): Quality checks (see ``_determine_bogus`` for the single-
+        # ended counterpart). 'N' bases in end motifs and non-standard
+        # chromosomes make a fragment bogus.
+        is_bogus: bool = ("N" in self.end5p or "N" in self.end3p or
+                          chrom not in _VALID_CHROMOSOME_SET)
+
+        # @NOTE(ds): A whole lot of length-related conditions might define a
+        # fragment to be bogus.
+        if length >= max_insert_size or length <= 0:
+            is_bogus = True
+        elif length != (end_pos - start_pos) or abs(tlen1) != abs(tlen2):
+            is_bogus = True
+
+        if read.mapping_quality < min_mapq or mate.mapping_quality < min_mapq:
+            is_bogus = True
+
+        # @NOTE(ds): Pairing across contigs and unmatched read orientations
+        # (two read1s or two read2s) are also unexpected and constitute
+        # bogus'ness.
+        if read.reference_id != mate.reference_id:
+            is_bogus = True
+        elif flag1 & flag2 & (_FLAG_READ1 | _FLAG_READ2):
+            is_bogus = True
+
+        self.is_bogus = is_bogus
 
     def _init_single_ended(
         self, read: pysam.AlignedSegment,
@@ -374,146 +475,50 @@ class Fragment:
                 self.end3p = aligned_seq[-MAX_KMER_LEN:]
 
         self.is_bogus = self._determine_bogus(
-            read, None, max_insert_size, min_mapq
+            read, max_insert_size, min_mapq
         )
 
     def _determine_bogus(
-        self, read: pysam.AlignedSegment, mate: Optional[pysam.AlignedSegment],
+        self, read: pysam.AlignedSegment,
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ
     ) -> bool:
         """
-        Determine if a fragment should be marked as bogus (low quality).
-        Importantly, this method must be called after *all* fragment
-        initialization code has run.
-
-        Applies comprehensive quality filters to identify fragments that should
-        be excluded from downstream analysis. Filters include mapping quality,
-        fragment length, sequence composition, and pairing consistency checks.
+        Determine if a single-ended fragment should be marked as bogus (low
+        quality). Importantly, this method must be called after *all*
+        fragment initialization code has run. Paired-end fragments are
+        checked in :meth:`_init_paired_ended`.
 
         Quality Filters Applied:
 
-        * **Sequence quality**: Fragments with 'N' bases in end motifs
+        * **Sequence quality**: 'N' bases in the observed end motif
         * **Chromosome validation**: Non-standard chromosome names
-        * **Length constraints**: Fragments outside 1-899 bp range
-        * **Mapping quality**: MAPQ < 20 for any read
-        * **Pairing consistency**: Mismatched orientations or cross-chromosome
-                                   pairs
-        * **Template length**: Inconsistent insert sizes between mates
+        * **Length constraints**: Fragments outside 1 to
+          ``max_insert_size - 1`` bp
+        * **Mapping quality**: MAPQ below ``min_mapq``
 
         Args:
-            read: Primary aligned read for quality assessment.
-            mate: Mate read for paired-end validation, or None for single-end.
+            read: Aligned read for quality assessment.
 
         Returns:
             bool: True if fragment fails quality filters, False otherwise
 
         Note:
-            * Single-end and paired-end data use different validation criteria
-            * Some quality thresholds are defined by module constants
             * Failed fragments are marked but not automatically removed
         """
         is_bogus: bool = False
 
-        if mate:
-            if 'N' in self.end5p or 'N' in self.end3p:
-                is_bogus = True
-        else:
-            observed_end: str = self.end5p if self.is_forward else self.end3p
-            if 'N' in observed_end:
-                is_bogus = True
-        if self.chrom not in VALID_CHROMOSOME_NAMES:
+        observed_end: str = self.end5p if self.is_forward else self.end3p
+        if "N" in observed_end:
             is_bogus = True
-
-        # @NOTE(ds): We are checking a subset of properties that apply to
-        # single-ended data and return early.
-        if not mate:
-            if self.length >= max_insert_size or self.length <= 0:
-                is_bogus = True
-            if read.mapping_quality < min_mapq:
-                is_bogus = True
-            return is_bogus
-
-        # @NOTE(ds): We operate on paired-ended sequencing data from this point
-        # on.
-        read_len: int = abs(read.template_length)
-        mate_len: int = abs(mate.template_length)
-
-        # @NOTE(ds): A whole lot of length-related conditions might define a
-        # fragment to be bogus.
+        if self.chrom not in _VALID_CHROMOSOME_SET:
+            is_bogus = True
         if self.length >= max_insert_size or self.length <= 0:
             is_bogus = True
-        elif (self.length != (self.end_pos - self.start_pos)) or \
-                (read_len != mate_len):
-            is_bogus = True
-
-        if read.mapping_quality < min_mapq or mate.mapping_quality < min_mapq:
-            is_bogus = True
-
-        # @NOTE(ds): Pairing across contigs and unmatched read orientations
-        # are also unexpected and constitute bogus'ness.
-        if (read.reference_name != mate.reference_name):
-            is_bogus = True
-        elif (read.is_read1 and mate.is_read1) or \
-                (read.is_read2 and mate.is_read2):
+        if read.mapping_quality < min_mapq:
             is_bogus = True
 
         return is_bogus
-
-    def _assign_read_pair_coords(
-        self, read1: pysam.AlignedSegment, read2: pysam.AlignedSegment
-    ) -> None:
-        # @NOTE(ds): We are only looking at properly aligned, paired reads so
-        # we should never encounter the following error.
-        if not (read1.reference_end and read2.reference_end and
-                read1.reference_name):
-            fail("_assign_read_pair_coords: possibly unmapped read")
-        s1: int = read1.reference_start
-        s2: int = read2.reference_start
-        e1: int = read1.reference_end
-        e2: int = read2.reference_end
-        assert (s1 < e1) and (s2 < e2)
-
-        left_read: pysam.AlignedSegment
-        right_read: pysam.AlignedSegment
-        if s1 < s2:
-            left_read = read1
-            right_read = read2
-        else:
-            # @BUG(ds): Unclear how we should handle cases of overlapping
-            # reads (i.e. ``s1 == s2``).
-            left_read = read2
-            right_read = read1
-
-        self.start_pos = min(s1, s2)
-        self.end_pos = max(e1, e2)
-        self.chrom = read1.reference_name
-        self.length = abs(left_read.template_length)
-
-        # @BUG(ds): Fragile code ahead!
-        # @BUG(ds): We did not choose ``read.query_alignment_sequence``. See
-        # the ``pysam`` docs for info on differences between the two. Also,
-        # sometimes there are Ns in the sequence.
-        assert left_read.query_sequence
-        assert right_read.query_sequence
-
-        # We could consider different read pair orientations. It seems to be
-        # the safest (i.e. most conservative) option to just consider FR
-        # read pairs, though.
-        default: str = 'N' * MAX_KMER_LEN
-        if left_read.is_forward and right_read.is_reverse:
-            # According to ``pysam``, the reverse read is already reverse-
-            # complemented. Thus, we shouldn't have to do anything, really.
-            self.end5p = left_read.query_sequence[0:MAX_KMER_LEN]
-            self.end3p = right_read.query_sequence[-MAX_KMER_LEN:]
-        else:
-            self.end5p = self.end3p = default
-
-        # @BUG(ds): Fragile code ahead!
-        if left_read.is_read1:
-            self.is_forward = left_read.is_forward
-        else:
-            self.is_forward = right_read.is_forward
 
     # @NOTE(ds): In the returned tuple, the first member is 5' and the
     # second member 3'.
@@ -564,7 +569,8 @@ class Fragment:
                  max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
                  min_mapq: int = MIN_MAPQ,
                  skip_supplementary: bool = False,
-                 require_proper_pair: bool = False) -> "FragmentList":
+                 require_proper_pair: bool = False,
+                 threads: int = 1) -> "FragmentList":
         """
         Extract fragments from a BAM file with optional mutation annotation.
 
@@ -600,6 +606,8 @@ class Fragment:
                 like bwa mem set 0x2 from an insert-size range estimated per
                 sample, so this removes most dinucleosomal (and some very
                 short) fragments. Cannot be combined with ``is_nanopore``.
+            threads: Number of htslib threads used to decompress the BAM
+                file. Default 1. Values above about 4 rarely help.
 
         Returns:
             FragmentList: List of extracted fragments with quality metrics
@@ -632,7 +640,9 @@ class Fragment:
             fail("require_proper_pair needs paired-end data, but "
                  "is_nanopore is set")
 
-        bam_file: pysam.AlignmentFile = pysam.AlignmentFile(filepath)
+        bam_file: pysam.AlignmentFile = pysam.AlignmentFile(
+            filepath, threads=threads
+        )
         if not bam_file.has_index():
             fail("please create an index for BAM file ``{}``".format(filepath))
 
@@ -657,103 +667,124 @@ class Fragment:
         num_duplicates: int = 0
         fragments: FragmentList = FragmentList()
 
-        if is_nanopore:
-            logger.info("processing BAM file ``{}`` as single-ended".format(
-                filepath))
-            progress_bar = tqdm.tqdm(total=idxstats_total_reads, leave=False)
-            num_unmapped_se: int = 0
-            num_non_primary: int = 0
+        # @NOTE(ds): The loops below allocate millions of objects (reads,
+        # fragments) that never form reference cycles. They still trigger
+        # Python's cyclic garbage collector over and over for nothing,
+        # really. Reference counting frees everything as usual, so we
+        # pause the collector while reading the BAM file.
+        gc_was_enabled: bool = gc.isenabled()
+        gc.disable()
+        try:
+            if is_nanopore:
+                logger.info(
+                    "processing BAM file ``{}`` as single-ended".format(
+                        filepath))
+                progress_bar = tqdm.tqdm(total=idxstats_total_reads,
+                                         leave=False)
+                num_unmapped_se: int = 0
+                num_non_primary: int = 0
 
-            for read in bam_file.fetch():
-                assert read.query_name
+                for read in bam_file.fetch():
+                    assert read.query_name
 
-                num_total_reads += 1
-                if (num_total_reads % increment == 0):
-                    progress_bar.update(increment)
+                    num_total_reads += 1
+                    if (num_total_reads % increment == 0):
+                        progress_bar.update(increment)
 
-                if read.is_unmapped:
-                    num_unmapped_se += 1
-                elif skip_supplementary and (read.is_secondary or
-                                             read.is_supplementary):
-                    num_non_primary += 1
-                elif read.is_duplicate:
-                    num_duplicates += 1
-                else:
-                    fragments.append(Fragment(read, None, mut_reads,
-                                              max_insert_size, min_mapq))
+                    if read.is_unmapped:
+                        num_unmapped_se += 1
+                    elif skip_supplementary and (read.is_secondary or
+                                                 read.is_supplementary):
+                        num_non_primary += 1
+                    elif read.is_duplicate:
+                        num_duplicates += 1
+                    else:
+                        fragments.append(Fragment(read, None, mut_reads,
+                                                  max_insert_size, min_mapq))
 
-            progress_bar.close()
-            logger.info(
-                "total reads: {}, unmapped: {}%, skipped secondary/"
-                "supplementary: {}%, duplicates: {}%".format(
-                    num_total_reads,
-                    round(100*num_unmapped_se/num_total_reads, 3),
-                    round(100*num_non_primary/num_total_reads, 3),
-                    round(100*num_duplicates/num_total_reads, 3)))
-        else:
-            logger.info("processing BAM file ``{}`` as paired-ended".format(
-                filepath))
-            progress_bar = tqdm.tqdm(total=idxstats_total_reads, leave=False)
+                progress_bar.close()
+                logger.info(
+                    "total reads: {}, unmapped: {}%, skipped secondary/"
+                    "supplementary: {}%, duplicates: {}%".format(
+                        num_total_reads,
+                        round(100*num_unmapped_se/num_total_reads, 3),
+                        round(100*num_non_primary/num_total_reads, 3),
+                        round(100*num_duplicates/num_total_reads, 3)))
+            else:
+                logger.info(
+                    "processing BAM file ``{}`` as paired-ended".format(
+                        filepath))
+                progress_bar = tqdm.tqdm(total=idxstats_total_reads,
+                                         leave=False)
 
-            num_unmapped: int = 0
-            num_non_primary_pe: int = 0
-            num_improper: int = 0
-            read_cache: dict[str, pysam.AlignedSegment] = {}
+                num_unmapped: int = 0
+                num_non_primary_pe: int = 0
+                num_improper: int = 0
+                read_cache: dict[str, pysam.AlignedSegment] = {}
 
-            for read in bam_file.fetch():
-                assert read.query_name
+                # @NOTE(ds): This loop runs once per read, so it reads the
+                # flag once and rejects unusable reads with a single bitmask
+                # test. The detailed checks only run for those rejected reads,
+                # to keep the counters for the log.
+                non_primary_mask: int = _FLAG_SECONDARY | _FLAG_SUPPLEMENTARY
+                skip_mask: int = _FLAG_UNMAPPED | _FLAG_DUPLICATE
+                if skip_supplementary:
+                    skip_mask |= non_primary_mask
 
-                invalid_read: bool = False
-                num_total_reads += 1
+                for read in bam_file.fetch():
+                    num_total_reads += 1
+                    if (num_total_reads % increment == 0):
+                        progress_bar.update(increment)
 
-                if (num_total_reads % increment == 0):
-                    progress_bar.update(increment)
+                    flag: int = read.flag
+                    if flag & skip_mask:
+                        if flag & _FLAG_UNMAPPED:
+                            num_unmapped += 1
+                        if flag & _FLAG_DUPLICATE:
+                            num_duplicates += 1
+                        if skip_supplementary and flag & non_primary_mask:
+                            num_non_primary_pe += 1
+                        continue
 
-                # @NOTE(ds): By default, we do not use ``is_proper_pair``
-                # because aligners set flag 0x2 from an estimated insert size
-                # range (bwa mem drops most dinucleosomal fragments that way)
-                # or set it incorrectly. We just find our pairs ourselves.
-                # ``require_proper_pair`` is opt-in for comparisons with tools
-                # that do filter on 0x2.
-                if read.is_unmapped:
-                    num_unmapped += 1
-                    invalid_read = True
-                if read.is_duplicate:
-                    num_duplicates += 1
-                    invalid_read = True
-                if skip_supplementary and (read.is_secondary or
-                                           read.is_supplementary):
-                    num_non_primary_pe += 1
-                    invalid_read = True
-                if require_proper_pair and not invalid_read and \
-                        not read.is_proper_pair:
-                    num_improper += 1
-                    invalid_read = True
+                    # @NOTE(ds): By default, we do not use
+                    # ``is_proper_pair`` because aligners set flag 0x2 from an
+                    # estimated insert size range (bwa mem drops most
+                    # dinucleosomal fragments that way) or set it incorrectly.
+                    # We just find our pairs ourselves. ``require_proper_pair``
+                    # is opt-in for comparisons with tools that do filter on
+                    # 0x2.
+                    if require_proper_pair and not flag & _FLAG_PROPER_PAIR:
+                        num_improper += 1
+                        continue
 
-                if not invalid_read:
-                    if read.query_name in read_cache:
-                        mate: pysam.AlignedSegment = \
-                            read_cache[read.query_name]
+                    name: Optional[str] = read.query_name
+                    assert name
+                    # @NOTE(ds): Popping the mate is a _major_ mem saver.
+                    mate: Optional[pysam.AlignedSegment] = \
+                        read_cache.pop(name, None)
+                    if mate is None:
+                        read_cache[name] = read
+                    else:
                         fragments.append(Fragment(read, mate, mut_reads,
                                                   max_insert_size, min_mapq))
-                        read_cache.pop(read.query_name)  # _major_ mem saver
-                    else:
-                        read_cache[read.query_name] = read
 
-            progress_bar.close()
-            logger.info(
-                "total reads: {}, unmapped: {:.3}%, duplicates: {:.3}%, "
-                "skipped secondary/supplementary: {:.3}%".format(
-                    num_total_reads, 100*num_unmapped/num_total_reads,
-                    100*num_duplicates/num_total_reads,
-                    100*num_non_primary_pe/num_total_reads))
-            if require_proper_pair:
-                logger.info("skipped reads without proper-pair flag: "
-                            "{:.3}%".format(
-                                100*num_improper/num_total_reads))
-            logger.info(
-                "{:.3}% reads left in cache (probably unpaired)".format(
-                    100*len(read_cache)/num_total_reads))
+                progress_bar.close()
+                logger.info(
+                    "total reads: {}, unmapped: {:.3}%, duplicates: {:.3}%, "
+                    "skipped secondary/supplementary: {:.3}%".format(
+                        num_total_reads, 100*num_unmapped/num_total_reads,
+                        100*num_duplicates/num_total_reads,
+                        100*num_non_primary_pe/num_total_reads))
+                if require_proper_pair:
+                    logger.info("skipped reads without proper-pair flag: "
+                                "{:.3}%".format(
+                                    100*num_improper/num_total_reads))
+                logger.info(
+                    "{:.3}% reads left in cache (probably unpaired)".format(
+                        100*len(read_cache)/num_total_reads))
+        finally:
+            if gc_was_enabled:
+                gc.enable()
 
         # @NOTE(ds): Careful cleanup. We must not leak memory.
         bam_file.close()
@@ -889,15 +920,18 @@ class Fragment:
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ,
         skip_supplementary: bool = False,
-        require_proper_pair: bool = False
+        require_proper_pair: bool = False,
+        threads: int = 1
     ) -> "FragmentCollection":
         """
         Process multiple BAM files in parallel and collect fragments in memory.
 
-        ``max_insert_size``, ``min_mapq``, ``skip_supplementary`` and
-        ``require_proper_pair`` are forwarded to
+        ``max_insert_size``, ``min_mapq``, ``skip_supplementary``,
+        ``require_proper_pair`` and ``threads`` are forwarded to
         :meth:`Fragment.from_bam` per worker (via ``functools.partial``); see
-        that method for their meaning.
+        that method for their meaning. The pool starts
+        ``detect_cpus() // threads`` workers (at least one), so that the
+        total number of threads stays close to the number of cores.
 
         Warning:
             This function has significant memory overhead. Consider using
@@ -913,13 +947,14 @@ class Fragment:
                     None if not vcfpaths else vcfpaths[idx]
                 input_data.append((filepath, vcfpath))
 
-            with Pool(processes=detect_cpus()) as pool:
+            with Pool(processes=max(1, detect_cpus() // threads)) as pool:
                 partial_task: Callable[[str, str], None] = partial(
                     task0, frags_per_bam=shared_collection,
                     is_nanopore=is_nanopore,
                     max_insert_size=max_insert_size, min_mapq=min_mapq,
                     skip_supplementary=skip_supplementary,
-                    require_proper_pair=require_proper_pair
+                    require_proper_pair=require_proper_pair,
+                    threads=threads
                 )
                 pool.starmap(partial_task, input_data)
 
@@ -935,7 +970,8 @@ class Fragment:
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ,
         skip_supplementary: bool = False,
-        require_proper_pair: bool = False
+        require_proper_pair: bool = False,
+        threads: int = 1
     ) -> None:
         """
         Process multiple BAM files in parallel and save fragments to .frag
@@ -947,10 +983,12 @@ class Fragment:
         by not storing all fragments in memory simultaneously. It can still be
         very expensive.
 
-        ``max_insert_size``, ``min_mapq``, ``skip_supplementary`` and
-        ``require_proper_pair`` are forwarded to
+        ``max_insert_size``, ``min_mapq``, ``skip_supplementary``,
+        ``require_proper_pair`` and ``threads`` are forwarded to
         :meth:`Fragment.from_bam` per worker (via ``functools.partial``); see
-        that method for their meaning.
+        that method for their meaning. The pool starts
+        ``detect_cpus() // threads`` workers (at least one), so that the
+        total number of threads stays close to the number of cores.
 
         Note:
             We use the same multiprocessing idioms as in ``from_bams``
@@ -961,12 +999,13 @@ class Fragment:
             vcfpath: Optional[str] = \
                 None if not vcfpaths else vcfpaths[idx]
             input_data.append((filepath, vcfpath))
-        with Pool(processes=detect_cpus()) as pool:
+        with Pool(processes=max(1, detect_cpus() // threads)) as pool:
             partial_task: Callable[[str, str], None] = partial(
                 task1, out_dir=out_dir, is_nanopore=is_nanopore,
                 max_insert_size=max_insert_size, min_mapq=min_mapq,
                 skip_supplementary=skip_supplementary,
-                require_proper_pair=require_proper_pair
+                require_proper_pair=require_proper_pair,
+                threads=threads
             )
             pool.starmap(partial_task, input_data)
 
@@ -1015,7 +1054,7 @@ class Fragment:
 
         fragment.is_bogus = (
             "N" in end5p or "N" in end3p or
-            chrom not in VALID_CHROMOSOME_NAMES or
+            chrom not in _VALID_CHROMOSOME_SET or
             length <= 0 or length >= INSERT_SIZE_UPPER_BOUND
         )
 
@@ -1027,7 +1066,8 @@ def task0(filepath: str, vcfpath: str | None,
           max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
           min_mapq: int = MIN_MAPQ,
           skip_supplementary: bool = False,
-          require_proper_pair: bool = False) -> None:
+          require_proper_pair: bool = False,
+          threads: int = 1) -> None:
     """
     Helper function for parallel BAM file processing.
 
@@ -1040,7 +1080,7 @@ def task0(filepath: str, vcfpath: str | None,
     """
     frags: FragmentList = Fragment.from_bam(
         filepath, vcfpath, is_nanopore, max_insert_size, min_mapq,
-        skip_supplementary, require_proper_pair
+        skip_supplementary, require_proper_pair, threads
     )
     filename: str = os.path.basename(filepath)
     name, _ = os.path.splitext(filename)
@@ -1052,7 +1092,8 @@ def task1(filepath: str, vcfpath: str | None,
           max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
           min_mapq: int = MIN_MAPQ,
           skip_supplementary: bool = False,
-          require_proper_pair: bool = False) -> None:
+          require_proper_pair: bool = False,
+          threads: int = 1) -> None:
     """
     Helper function for parallel BAM file processing.
     """
@@ -1060,7 +1101,7 @@ def task1(filepath: str, vcfpath: str | None,
 
     frags: FragmentList = Fragment.from_bam(
         filepath, vcfpath, is_nanopore, max_insert_size, min_mapq,
-        skip_supplementary, require_proper_pair
+        skip_supplementary, require_proper_pair, threads
     )
     filename: str = os.path.basename(filepath)
     name, _ = os.path.splitext(filename)

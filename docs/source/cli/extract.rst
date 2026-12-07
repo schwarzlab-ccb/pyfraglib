@@ -23,6 +23,7 @@ Options
    --require-proper-pair    Ignore paired-end reads without the proper-pair flag (0x2)
    --max-insert-size INT    Upper bound on fragment length in bp (default: 900)
    --min-mapq INT           Minimum mapping quality per read (default: 20)
+   --threads INT            Threads to decompress each BAM file (default: up to 4 for one file, 1 with --bam-dir)
 
 If the ``--with-vcf`` flag is set, ``pyfraglib`` will search for one *VCF* file per *BAM*. The *VCF* must be named identically, except for the file extension which must be ``.vcf`` instead of ``.bam``. *BAM* files must be indexed.
 
