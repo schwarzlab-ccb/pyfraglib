@@ -42,4 +42,4 @@ dependencies:
   - pip:
     - pyfraglib==0.7.1
 
-prefix: "/home/cp5930/miniforge3/envs/pyfraglib"
+prefix: "<your_prefix_path>"
