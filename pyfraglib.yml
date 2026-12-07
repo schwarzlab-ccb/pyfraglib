@@ -40,6 +40,6 @@ dependencies:
   - tzdata=2025c=hc9c84f9_1
   - zstd=1.5.7=hb78ec9c_6
   - pip:
-    - pyfraglib==0.7.0
+    - pyfraglib==0.7.1
 
 prefix: "/home/cp5930/miniforge3/envs/pyfraglib"
