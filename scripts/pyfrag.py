@@ -178,6 +178,11 @@ def create_argparser() -> argparse.ArgumentParser:
         "every molecule yields at most one fragment. Applies to paired-end "
         "and single-end data. Not set by default.")
     argparser_extract.add_argument(
+        "--require-proper-pair", action="store_true",
+        dest="require_proper_pair", default=False,
+        help="If set, paired-end reads without the proper-pair flag (0x2) "
+        "are ignored. Incompatible with --nanopore. Not set by default.")
+    argparser_extract.add_argument(
         "--max-insert-size", type=int, dest="max_insert_size", default=900,
         help="Upper bound on fragment insert size (bp). Fragments whose "
         "length is at or above this value are marked bogus during "
@@ -289,11 +294,15 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
     max_insert_size: Final[int] = args.max_insert_size
     min_mapq: Final[int] = args.min_mapq
     skip_supplementary: Final[bool] = args.skip_supplementary
+    require_proper_pair: Final[bool] = args.require_proper_pair
 
     if bam_file and bam_dir:
         fail("--bam-dir and --bam-file are incompatible options", logger)
     elif not bam_file and not bam_dir:
         fail("either one of --bam-dir or --bam-file is required", logger)
+    if require_proper_pair and is_nanopore:
+        fail("--require-proper-pair and --nanopore are incompatible "
+             "options", logger)
 
     bam_files: list[str] = []
     if bam_dir:
@@ -327,8 +336,9 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
 
     logger.info(
         "QC thresholds: max insert size = {} bp, min MAPQ = {}, skip "
-        "secondary/supplementary = {}".format(
-            max_insert_size, min_mapq, skip_supplementary
+        "secondary/supplementary = {}, require proper pair = {}".format(
+            max_insert_size, min_mapq, skip_supplementary,
+            require_proper_pair
         )
     )
 
@@ -338,6 +348,7 @@ def extract(out_dir: str, args: argparse.Namespace) -> None:
         bam_files, vcf_files, out_dir, is_nanopore,
         max_insert_size=max_insert_size, min_mapq=min_mapq,
         skip_supplementary=skip_supplementary,
+        require_proper_pair=require_proper_pair,
     )
 
 

@@ -20,6 +20,7 @@ Options
    --with-vcf               Search for VCF file for mutation annotation (optional)
    --nanopore               Process BAM as single-ended (e.g. Nanopore) data
    --skip-supplementary     Ignore secondary and supplementary alignments
+   --require-proper-pair    Ignore paired-end reads without the proper-pair flag (0x2)
    --max-insert-size INT    Upper bound on fragment length in bp (default: 900)
    --min-mapq INT           Minimum mapping quality per read (default: 20)
 
@@ -63,7 +64,22 @@ The extraction process marks fragments as low quality ("bogus") if they fail any
 - **No 'N' bases**: No ambiguous nucleotides in the observed fragment end motifs
 - **Consistent pairing**: For paired-end data, both reads must map to the same chromosome in opposite orientations with matching template lengths
 
-Duplicate-flagged reads are always skipped; secondary and supplementary alignments only with ``--skip-supplementary``.
+Duplicate-flagged reads are always skipped; secondary and supplementary alignments only with ``--skip-supplementary``; reads without the proper-pair flag only with ``--require-proper-pair`` (see below).
+
+The Proper-Pair Flag
+--------------------
+
+By default, ``pyfraglib`` ignores the SAM proper-pair flag (``0x2``) and pairs reads by name itself, applying the consistency checks above. This is a deliberate choice that differs from other fragmentomics tools such as FinaleToolkit, which drop every read without ``0x2``.
+
+Aligners oftentimes set ``0x2`` from an insert size range. ``bwa mem``, for example, infers this range from the bulk of the data, which for cfDNA is the mononucleosomal peak around 167 bp. Fragments outside the range lose the flag. Filtering on ``0x2`` might therefore remove the dinucleosomal peak (~330 bp) from fragment length distributions and can deplete short fragments, which are enriched in tumour-derived cfDNA.
+
+``--require-proper-pair`` reproduces this behaviour so that results can be compared with tools that filter on ``0x2``. We do not recommend it for regular analyses. It is incompatible with ``--nanopore``, since single-end reads never carry ``0x2``.
+
+.. code-block:: bash
+
+   # mimic tools that filter on the proper-pair flag
+   pyfrag.py extract --bam-file sample.bam --require-proper-pair \
+       --out-dir fragments_proper/
 
 General Tips
 ------------

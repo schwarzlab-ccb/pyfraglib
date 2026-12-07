@@ -396,6 +396,62 @@ class TestSkipSupplementary(unittest.TestCase):
         self.assertEqual(motifs_3p["TGGG"], 1)
 
 
+class TestRequireProperPair(unittest.TestCase):
+    """``require_proper_pair`` drops pairs without flag 0x2."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.bam = os.path.join(self.tmpdir, "pe.bam")
+        header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+                  "SQ": [{"SN": "chr1", "LN": 10_000}]}
+        # @NOTE(ds): A proper 167 bp pair (99/147) and a 340 bp
+        # dinucleosomal pair the aligner did not flag as proper (97/145).
+        pairs: list[tuple[str, int, int, int, int]] = [
+            ("mono", 1000, 167, 99, 147),
+            ("di", 3000, 340, 97, 145),
+        ]
+        segs: list[pysam.AlignedSegment] = []
+        with pysam.AlignmentFile(self.bam, "wb", header=header) as fh:
+            for name, start, length, flag1, flag2 in pairs:
+                mate_start: int = start + length - 50
+                for flag, pos, mpos, tlen in [
+                    (flag1, start, mate_start, length),
+                    (flag2, mate_start, start, -length),
+                ]:
+                    seg = pysam.AlignedSegment(fh.header)
+                    seg.query_name = name
+                    seg.flag = flag
+                    seg.reference_id = 0
+                    seg.reference_start = pos
+                    seg.next_reference_id = 0
+                    seg.next_reference_start = mpos
+                    seg.template_length = tlen
+                    seg.mapping_quality = 60
+                    seg.cigarstring = "50M"
+                    seg.query_sequence = "CCCA" + "A" * 42 + "TGGG"
+                    seg.query_qualities = pysam.qualitystring_to_array(
+                        "I" * 50)
+                    segs.append(seg)
+            for seg in sorted(segs, key=lambda s: s.reference_start):
+                fh.write(seg)
+        pysam.index(self.bam)  # type: ignore[attr-defined]
+
+    def tearDown(self) -> None:
+        for f in os.listdir(self.tmpdir):
+            os.remove(os.path.join(self.tmpdir, f))
+        os.rmdir(self.tmpdir)
+
+    def test_default_ignores_proper_pair_flag(self) -> None:
+        frags = Fragment.from_bam(self.bam, None)
+        lengths = sorted(f.length for f in frags)
+        self.assertEqual(lengths, [167, 340])
+        self.assertTrue(all(not f.is_bogus for f in frags))
+
+    def test_require_proper_pair(self) -> None:
+        frags = Fragment.from_bam(self.bam, None, require_proper_pair=True)
+        self.assertEqual([f.length for f in frags], [167])
+
+
 class TestFragmentCollection(unittest.TestCase):
     """Test FragmentCollection class functionality."""
 

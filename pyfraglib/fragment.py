@@ -563,7 +563,8 @@ class Fragment:
                  is_nanopore: bool = False,
                  max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
                  min_mapq: int = MIN_MAPQ,
-                 skip_supplementary: bool = False) -> "FragmentList":
+                 skip_supplementary: bool = False,
+                 require_proper_pair: bool = False) -> "FragmentList":
         """
         Extract fragments from a BAM file with optional mutation annotation.
 
@@ -594,6 +595,11 @@ class Fragment:
                 alignments are ignored so that each molecule yields at most
                 one fragment. Default False. Recommended for long-read data,
                 where split and multi-mapping alignments are common.
+            require_proper_pair: If True, paired-end reads without the
+                proper-pair flag (0x2) are ignored. Default False. Aligners
+                like bwa mem set 0x2 from an insert-size range estimated per
+                sample, so this removes most dinucleosomal (and some very
+                short) fragments. Cannot be combined with ``is_nanopore``.
 
         Returns:
             FragmentList: List of extracted fragments with quality metrics
@@ -621,6 +627,10 @@ class Fragment:
             * :func:`Fragment.bams_to_frags`: Batch processing to .frag files
         """
         logger: logging.Logger = get_logger()
+
+        if is_nanopore and require_proper_pair:
+            fail("require_proper_pair needs paired-end data, but "
+                 "is_nanopore is set")
 
         bam_file: pysam.AlignmentFile = pysam.AlignmentFile(filepath)
         if not bam_file.has_index():
@@ -687,6 +697,7 @@ class Fragment:
 
             num_unmapped: int = 0
             num_non_primary_pe: int = 0
+            num_improper: int = 0
             read_cache: dict[str, pysam.AlignedSegment] = {}
 
             for read in bam_file.fetch():
@@ -698,9 +709,12 @@ class Fragment:
                 if (num_total_reads % increment == 0):
                     progress_bar.update(increment)
 
-                # @NOTE(ds): We cannot use ``is_proper_pair`` here because some
-                # aligners do weird stuff and set flag 0x2 incorrectly. We
-                # just find our pairs ourselves.
+                # @NOTE(ds): By default, we do not use ``is_proper_pair``
+                # because aligners set flag 0x2 from an estimated insert size
+                # range (bwa mem drops most dinucleosomal fragments that way)
+                # or set it incorrectly. We just find our pairs ourselves.
+                # ``require_proper_pair`` is opt-in for comparisons with tools
+                # that do filter on 0x2.
                 if read.is_unmapped:
                     num_unmapped += 1
                     invalid_read = True
@@ -710,6 +724,10 @@ class Fragment:
                 if skip_supplementary and (read.is_secondary or
                                            read.is_supplementary):
                     num_non_primary_pe += 1
+                    invalid_read = True
+                if require_proper_pair and not invalid_read and \
+                        not read.is_proper_pair:
+                    num_improper += 1
                     invalid_read = True
 
                 if not invalid_read:
@@ -729,6 +747,10 @@ class Fragment:
                     num_total_reads, 100*num_unmapped/num_total_reads,
                     100*num_duplicates/num_total_reads,
                     100*num_non_primary_pe/num_total_reads))
+            if require_proper_pair:
+                logger.info("skipped reads without proper-pair flag: "
+                            "{:.3}%".format(
+                                100*num_improper/num_total_reads))
             logger.info(
                 "{:.3}% reads left in cache (probably unpaired)".format(
                     100*len(read_cache)/num_total_reads))
@@ -866,13 +888,14 @@ class Fragment:
         is_nanopore: bool = False,
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ,
-        skip_supplementary: bool = False
+        skip_supplementary: bool = False,
+        require_proper_pair: bool = False
     ) -> "FragmentCollection":
         """
         Process multiple BAM files in parallel and collect fragments in memory.
 
-        ``max_insert_size``, ``min_mapq`` and ``skip_supplementary`` are
-        forwarded to
+        ``max_insert_size``, ``min_mapq``, ``skip_supplementary`` and
+        ``require_proper_pair`` are forwarded to
         :meth:`Fragment.from_bam` per worker (via ``functools.partial``); see
         that method for their meaning.
 
@@ -895,7 +918,8 @@ class Fragment:
                     task0, frags_per_bam=shared_collection,
                     is_nanopore=is_nanopore,
                     max_insert_size=max_insert_size, min_mapq=min_mapq,
-                    skip_supplementary=skip_supplementary
+                    skip_supplementary=skip_supplementary,
+                    require_proper_pair=require_proper_pair
                 )
                 pool.starmap(partial_task, input_data)
 
@@ -910,7 +934,8 @@ class Fragment:
         is_nanopore: bool = False,
         max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
         min_mapq: int = MIN_MAPQ,
-        skip_supplementary: bool = False
+        skip_supplementary: bool = False,
+        require_proper_pair: bool = False
     ) -> None:
         """
         Process multiple BAM files in parallel and save fragments to .frag
@@ -922,8 +947,8 @@ class Fragment:
         by not storing all fragments in memory simultaneously. It can still be
         very expensive.
 
-        ``max_insert_size``, ``min_mapq`` and ``skip_supplementary`` are
-        forwarded to
+        ``max_insert_size``, ``min_mapq``, ``skip_supplementary`` and
+        ``require_proper_pair`` are forwarded to
         :meth:`Fragment.from_bam` per worker (via ``functools.partial``); see
         that method for their meaning.
 
@@ -940,7 +965,8 @@ class Fragment:
             partial_task: Callable[[str, str], None] = partial(
                 task1, out_dir=out_dir, is_nanopore=is_nanopore,
                 max_insert_size=max_insert_size, min_mapq=min_mapq,
-                skip_supplementary=skip_supplementary
+                skip_supplementary=skip_supplementary,
+                require_proper_pair=require_proper_pair
             )
             pool.starmap(partial_task, input_data)
 
@@ -1000,7 +1026,8 @@ def task0(filepath: str, vcfpath: str | None,
           frags_per_bam: "FragmentCollection", is_nanopore: bool,
           max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
           min_mapq: int = MIN_MAPQ,
-          skip_supplementary: bool = False) -> None:
+          skip_supplementary: bool = False,
+          require_proper_pair: bool = False) -> None:
     """
     Helper function for parallel BAM file processing.
 
@@ -1013,7 +1040,7 @@ def task0(filepath: str, vcfpath: str | None,
     """
     frags: FragmentList = Fragment.from_bam(
         filepath, vcfpath, is_nanopore, max_insert_size, min_mapq,
-        skip_supplementary
+        skip_supplementary, require_proper_pair
     )
     filename: str = os.path.basename(filepath)
     name, _ = os.path.splitext(filename)
@@ -1024,7 +1051,8 @@ def task1(filepath: str, vcfpath: str | None,
           out_dir: str, is_nanopore: bool,
           max_insert_size: int = INSERT_SIZE_UPPER_BOUND,
           min_mapq: int = MIN_MAPQ,
-          skip_supplementary: bool = False) -> None:
+          skip_supplementary: bool = False,
+          require_proper_pair: bool = False) -> None:
     """
     Helper function for parallel BAM file processing.
     """
@@ -1032,7 +1060,7 @@ def task1(filepath: str, vcfpath: str | None,
 
     frags: FragmentList = Fragment.from_bam(
         filepath, vcfpath, is_nanopore, max_insert_size, min_mapq,
-        skip_supplementary
+        skip_supplementary, require_proper_pair
     )
     filename: str = os.path.basename(filepath)
     name, _ = os.path.splitext(filename)
